@@ -161,31 +161,34 @@ class ReportOrderingTests(unittest.TestCase):
     def test_sales_sorts_push_codes_without_sales_to_the_end(self):
         svc = self._service()
         order = svc._build_report_order_sql("sold_qty", "desc")
-        self.assertTrue(order.startswith("(agg.sold_qty > 0 OR agg.sold_revenue > 0) DESC"))
+        self.assertTrue(order.startswith("(agg.gross_qty > 0 OR agg.return_qty > 0) DESC"))
         self.assertIn("agg.sold_qty DESC", order)
         self.assertTrue(order.endswith("agg.code ASC"))
 
         order_asc = svc._build_report_order_sql("sold_revenue", "asc")
-        self.assertTrue(order_asc.startswith("(agg.sold_qty > 0 OR agg.sold_revenue > 0) DESC"))
+        self.assertTrue(order_asc.startswith("(agg.gross_qty > 0 OR agg.return_qty > 0) DESC"))
         self.assertIn("agg.sold_revenue ASC", order_asc)
 
     def test_other_sorts_do_not_force_sales_first(self):
         svc = self._service()
         order = svc._build_report_order_sql("current_stock", "desc")
-        self.assertFalse(order.startswith("(agg.sold_qty > 0"))
+        self.assertFalse(order.startswith("(agg.gross_qty > 0"))
         self.assertTrue(order.startswith("agg.current_stock DESC"))
         self.assertEqual(svc._build_report_order_sql("unknown", "desc").split(",")[1].strip(), "agg.sold_qty DESC")
 
-    def test_base_sql_lists_catalog_and_applies_filters(self):
+    def test_base_sql_lists_period_codes_and_applies_filters(self):
         svc = self._service()
         params = {}
         sql = svc._build_report_base_sql(params, keyword="pn", only_priority_codes=True, min_qty=5, min_revenue=0)
-        self.assertIn("FROM sales_product_catalog c", sql)
-        self.assertIn("LEFT JOIN tmp_period_sales ps", sql)
+        self.assertEqual(sql.count("tmp_period_sales"), 1)
+        self.assertIn("FROM tmp_period_sales ps", sql)
+        self.assertIn("LEFT JOIN sales_product_catalog c", sql)
         self.assertIn("LEFT JOIN sales_product_stock_current st", sql)
         self.assertIn("sp.code IS NOT NULL", sql)
-        self.assertIn("COALESCE(ps.sold_qty, 0) >= :min_qty", sql)
-        self.assertNotIn("COALESCE(ps.sold_revenue, 0) >= :min_revenue", sql)
+        self.assertIn("COALESCE(ps.gross_qty, 0) >= :min_qty", sql)
+        self.assertNotIn(">= :min_revenue", sql)
+        by_revenue = svc._build_report_base_sql({}, keyword="", only_priority_codes=False, min_qty=0, min_revenue=9)
+        self.assertIn("COALESCE(ps.sold_revenue, 0) >= :min_revenue", by_revenue)
         self.assertEqual(params["keyword"], "%pn%")
         self.assertEqual(params["brand_key"], "unbee")
 
@@ -210,12 +213,40 @@ class CatalogMirrorsSaleworkTests(unittest.TestCase):
         seed = inspect.getsource(SalesManagementService._ensure_catalog_seeded)
         self.assertNotIn("sales_report_items", seed)
 
-    def test_export_by_shop_skips_codes_outside_catalog(self):
-        import inspect
-        from services.salesManagementService import SalesManagementService
+    def test_export_by_shop_keeps_sold_codes_deleted_from_salework(self):
+        import json
+        from unittest.mock import MagicMock, patch
+        from services.salesManagementService import SalesManagementService as Service
 
-        src = inspect.getsource(SalesManagementService.get_report_by_shop_for_export)
-        self.assertIn("if code not in catalog_names:", src)
+        report = {"data": {"product_report": {"Tiktok": {"shop1": {"GONE1": {"name": "Da xoa", "amount": 3, "revenue": 300}}}}}}
+        svc = Service.__new__(Service)
+        svc.brand_key = "unbee"
+        svc.db = MagicMock()
+        svc.db.execute.return_value.fetchall.side_effect = [[("LIVE1", "Con ban")], [], []]
+        rows = [{"code": "GONE1", "name": "Da xoa", "channel": "Tiktok", "shop_id": "shop1", "sold_qty": 3, "sold_revenue": 300}]
+        with patch.object(Service, "_fetch_runs_with_payload", return_value=[(1, 0, 1, json.dumps(report))]), \
+                patch.object(Service, "_ensure_catalog_seeded"), \
+                patch.object(Service, "load_returns", return_value=[]), \
+                patch("services.salesManagementService.aggregate_sales_report_by_shop", return_value=rows):
+            exported = {r["code"]: r["gross_qty"] for r in svc.get_report_by_shop_for_export(time_start=0, time_end=1)}
+        self.assertEqual(exported, {"GONE1": 3.0, "LIVE1": 0.0})
+
+
+class ReturnsCoverageTests(unittest.TestCase):
+    def test_counts_complete_vietnam_days_only(self):
+        from unittest.mock import MagicMock, patch
+        from services.salesManagementService import SalesManagementService as Service
+
+        day, midnight = 86_400_000, 1767200400000  # 2026-01-01 00:00 VN
+        svc = Service.__new__(Service)
+        svc.brand_key = "unbee"
+        svc.db = MagicMock()
+        svc.db.execute.return_value.scalar.return_value = 2
+        with patch("services.salesManagementService.time.time", return_value=(midnight + 10 * day + 5000) / 1000):
+            self.assertEqual(svc.returns_coverage(midnight, midnight + 3 * day - 60000), {"done": 2, "total": 3})
+            self.assertEqual(svc.returns_coverage(midnight, midnight + 3 * day)["total"], 3)
+            self.assertEqual(svc.returns_coverage(midnight + 8 * day, midnight + 11 * day)["total"], 2)
+            self.assertEqual(svc.returns_coverage(midnight + 10 * day, midnight + 11 * day), {"done": 0, "total": 0})
 
 
 class CatalogDailyRefreshTests(unittest.TestCase):

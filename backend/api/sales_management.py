@@ -38,7 +38,7 @@ def get_household_sales_report(
     min_revenue: float = Query(0),
     page: int = Query(1),
     page_size: int = Query(50),
-    sort_by: str = Query("sold_qty"),
+    sort_by: str = Query("gross_qty"),
     sort_dir: str = Query("desc"),
     top_n: int = Query(0),
     db: Session = Depends(get_db),
@@ -71,7 +71,7 @@ def export_household_sales_report(
     keyword: Optional[str] = Query(None),
     min_qty: float = Query(0),
     min_revenue: float = Query(0),
-    sort_by: str = Query("sold_qty"),
+    sort_by: str = Query("gross_qty"),
     sort_dir: str = Query("desc"),
     top_n: int = Query(0),
     db: Session = Depends(get_db),
@@ -105,19 +105,23 @@ def export_household_sales_report(
             "Shop",
             "Shop ID",
             "Nguon Salework",
+            "Hoan/tra",
+            "Ban thuc",
         ])
         for row in data.get("items") or []:
             shops = row.get("shops") or []
             ws.append([
                 row.get("code", ""),
                 row.get("name", ""),
-                row.get("sold_qty", 0),
+                row.get("gross_qty", 0),
                 row.get("sold_revenue", 0),
                 row.get("current_stock", 0),
                 ", ".join(row.get("channels") or []),
                 ", ".join(sorted({str(s.get("shop_name") or "") for s in shops if s.get("shop_name")})),
                 ", ".join(sorted({str(s.get("shop_id") or "") for s in shops if s.get("shop_id")})),
                 ", ".join(sorted({str(s.get("brand_key") or "") for s in shops if s.get("brand_key")})),
+                row.get("return_qty", 0),
+                row.get("sold_qty", 0),
             ])
 
         output = io.BytesIO()
@@ -397,17 +401,21 @@ def export_sales_report(
             "Kenh",
             "Shop",
             "Uu tien",
+            "Hoan/tra",
+            "Ban thuc",
         ])
         for row in rows:
             ws.append([
                 row.get("code", ""),
                 row.get("name", ""),
-                row.get("sold_qty", 0),
+                row.get("gross_qty", 0),
                 row.get("sold_revenue", 0),
                 row.get("current_stock", 0),
                 row.get("channel", ""),
                 row.get("shop_id", ""),
                 "Yes" if row.get("is_priority") else "",
+                row.get("return_qty", 0),
+                row.get("sold_qty", 0),
             ])
 
         output = io.BytesIO()

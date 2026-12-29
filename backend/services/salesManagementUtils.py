@@ -36,6 +36,39 @@ def filter_nested_runs(runs: List) -> List:
     return [(r[0], r[1], r[2], r[3]) for r in selected]
 
 
+def is_price_missing(product: Dict) -> bool:
+    """Salework blanks name and revenue of old order lines once their product is deleted."""
+    return (
+        isinstance(product, dict)
+        and float(product.get("amount") or 0) > 0
+        and not float(product.get("revenue") or 0)
+        and not str(product.get("name") or "").strip()
+    )
+
+
+def restore_missing_prices(product_report: Dict, shop_prices: Dict, code_prices: Dict) -> int:
+    """Fill blanked lines in place from known unit prices; returns how many were filled.
+
+    shop_prices: {(code, channel, shop_id): (unit_price, name)}, code_prices: {code: (unit_price, name)}.
+    """
+    restored = 0
+    for channel, shops in (product_report or {}).items() if isinstance(product_report, dict) else []:
+        for shop in shops if isinstance(shops, list) else []:
+            shop_id = str((shop or {}).get("shopId", "")).strip()
+            for product in (shop or {}).get("products") or []:
+                if not is_price_missing(product):
+                    continue
+                code = str(product.get("code") or "").strip().upper()
+                known = shop_prices.get((code, str(channel).strip(), shop_id)) or code_prices.get(code)
+                if not known or not known[0]:
+                    continue
+                product["revenue"] = round(float(product["amount"]) * known[0], 2)
+                product["name"] = known[1] or ""
+                product["price_restored"] = True
+                restored += 1
+    return restored
+
+
 def aggregate_sales_report(product_report: Dict) -> List[Dict]:
     """Normalize Salework product_report object to aggregated rows by code."""
     aggregate: Dict[str, Dict] = {}

@@ -13,6 +13,7 @@ import {
 import dayjs from 'dayjs';
 import * as XLSX from 'xlsx';
 import salesManagementApi from '../api/salesManagementApi';
+import ReturnsCoverageAlert, { isReturnsMissing } from './ReturnsCoverageAlert';
 
 const formatNumber = (v) => Number(v || 0).toLocaleString('vi-VN');
 
@@ -90,7 +91,7 @@ const HouseholdSalesPanel = ({
             },
             {
                 title: 'Số lượng bán',
-                dataIndex: 'sold_qty',
+                dataIndex: 'gross_qty',
                 width: 110,
                 align: 'right',
                 render: formatNumber,
@@ -120,8 +121,22 @@ const HouseholdSalesPanel = ({
                     </span>
                 ),
             },
+            {
+                title: 'Hoàn/trả',
+                dataIndex: 'return_qty',
+                width: 90,
+                align: 'right',
+                render: (v) => (!Number(v) && isReturnsMissing(reportMeta?.returns_days) ? 'Chưa có' : formatNumber(v)),
+            },
+            {
+                title: 'Bán thực',
+                dataIndex: 'sold_qty',
+                width: 100,
+                align: 'right',
+                render: formatNumber,
+            },
         ],
-        [accentColor]
+        [accentColor, reportMeta]
     );
 
     const displayRows = useMemo(() => {
@@ -387,13 +402,14 @@ const HouseholdSalesPanel = ({
                 </div>
             ) : null}
 
+            <ReturnsCoverageAlert days={reportMeta?.returns_days} />
             <Table
                 size="small"
                 rowKey={(row) => row.code}
                 columns={columns}
                 dataSource={displayRows}
                 loading={loading}
-                scroll={{ x: 700 }}
+                scroll={{ x: 790 }}
                 locale={{
                     emptyText: 'Không có số bán khớp trong khoảng thời gian',
                 }}

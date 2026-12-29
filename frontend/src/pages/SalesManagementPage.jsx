@@ -18,6 +18,7 @@ import salesManagementApi from '../api/salesManagementApi';
 import { getStoredUser, canManageModule } from '../utils/permissions';
 import AccessModeBadge from '../components/AccessModeBadge';
 import HouseholdSalesPanel from '../components/HouseholdSalesPanel';
+import ReturnsCoverageAlert, { isReturnsMissing } from '../components/ReturnsCoverageAlert';
 
 const SALES_BRANDS = [
     { key: 'unbee', label: 'Unbee', color: '#1677ff' },
@@ -27,8 +28,10 @@ const SALES_BRANDS = [
 
 const HOUSEHOLD_MODE_KEY = 'household';
 const SALES_PAGE_SIZE_OPTIONS = ['20', '50', '100', '200'];
-const DEFAULT_SALES_SORT = { sort_by: 'sold_qty', sort_dir: 'desc' };
-const SORTABLE_FIELDS = new Set(['code', 'sold_qty', 'sold_revenue', 'current_stock', 'shops_count']);
+const DEFAULT_SALES_SORT = { sort_by: 'gross_qty', sort_dir: 'desc' };
+const SORTABLE_FIELDS = new Set([
+    'code', 'gross_qty', 'sold_revenue', 'current_stock', 'shops_count', 'return_qty', 'sold_qty',
+]);
 
 const HOUSEHOLDS = [
     { key: 'le_doan_bac', label: 'Hộ kinh doanh Lê Doãn Bắc', color: '#08979c' },
@@ -325,11 +328,11 @@ const SalesManagementPage = () => {
         { title: 'Tên sản phẩm', dataIndex: 'name', ellipsis: true },
         {
             title: 'SL bán',
-            dataIndex: 'sold_qty',
-            width: 120,
+            dataIndex: 'gross_qty',
+            width: 110,
             align: 'right',
             sorter: true,
-            sortOrder: sortOrderFor('sold_qty'),
+            sortOrder: sortOrderFor('gross_qty'),
             render: (v) => {
                 const n = Number(v || 0);
                 return <span style={n > 0 ? undefined : { color: '#bfbfbf' }}>{n.toLocaleString('vi-VN')}</span>;
@@ -344,7 +347,8 @@ const SalesManagementPage = () => {
             sortOrder: sortOrderFor('sold_revenue'),
             render: (v) => {
                 const n = Number(v || 0);
-                return <span style={n > 0 ? undefined : { color: '#bfbfbf' }}>{n.toLocaleString('vi-VN')}</span>;
+                const color = n > 0 ? undefined : (n < 0 ? '#cf1322' : '#bfbfbf');
+                return <b style={{ color }}>{n.toLocaleString('vi-VN')}</b>;
             },
         },
         {
@@ -362,14 +366,15 @@ const SalesManagementPage = () => {
         {
             title: 'Trạng thái',
             key: 'status',
-            width: 150,
+            width: 170,
             render: (_, row) => {
-                const sold = Number(row.sold_qty || 0) > 0;
+                const sold = Number(row.gross_qty || 0) > 0;
                 const inStock = Number(row.current_stock || 0) > 0;
                 return (
                     <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                         {!sold ? <Tag color="default">Chưa bán trong kỳ</Tag> : null}
-                        {!inStock ? <Tag color="volcano">Hết tồn</Tag> : null}
+                        {row.on_salework === false ? <Tag color="purple">Đã xóa trên Salework</Tag> : null}
+                        {!inStock && row.on_salework !== false ? <Tag color="volcano">Hết tồn</Tag> : null}
                     </div>
                 );
             },
@@ -392,6 +397,34 @@ const SalesManagementPage = () => {
             align: 'right',
             sorter: true,
             sortOrder: sortOrderFor('shops_count'),
+        },
+        {
+            title: 'Hoàn/trả',
+            dataIndex: 'return_qty',
+            width: 110,
+            align: 'right',
+            sorter: true,
+            sortOrder: sortOrderFor('return_qty'),
+            render: (v) => {
+                const n = Number(v || 0);
+                if (!n && isReturnsMissing(salesSummary?.returns_days)) {
+                    return <span style={{ color: '#bfbfbf' }}>Chưa có</span>;
+                }
+                return <span style={{ color: n > 0 ? '#d46b08' : '#bfbfbf' }}>{n > 0 ? '-' : ''}{n.toLocaleString('vi-VN')}</span>;
+            },
+        },
+        {
+            title: 'Bán thực',
+            dataIndex: 'sold_qty',
+            width: 120,
+            align: 'right',
+            sorter: true,
+            sortOrder: sortOrderFor('sold_qty'),
+            render: (v) => {
+                const n = Number(v || 0);
+                const color = n > 0 ? undefined : (n < 0 ? '#cf1322' : '#bfbfbf');
+                return <b style={{ color }}>{n.toLocaleString('vi-VN')}</b>;
+            },
         },
     ];
 
@@ -605,8 +638,9 @@ const SalesManagementPage = () => {
                     </Tag>
                 ) : null}
                 {syncStatus?.latest_time_end ? (
-                    <Tag color="purple">
-                        Sync đến: {dayjs(syncStatus.latest_time_end).format('DD/MM/YYYY HH:mm:ss')}
+                    <Tag color={dayjs().diff(dayjs(syncStatus.latest_time_end), 'minute') > 60 ? 'red' : 'purple'}>
+                        {dayjs().diff(dayjs(syncStatus.latest_time_end), 'minute') > 60 ? 'Ngừng cập nhật từ: ' : 'Sync đến: '}
+                        {dayjs(syncStatus.latest_time_end).format('DD/MM/YYYY HH:mm:ss')}
                     </Tag>
                 ) : null}
                 {syncStatus?.latest_stock_synced_at_ms ? (
@@ -637,9 +671,13 @@ const SalesManagementPage = () => {
             )}
 
             <div style={{ marginBottom: 8, color: '#666', fontSize: 12 }}>
-                Hiển thị tất cả mã của nhãn (kể cả chưa bán trong kỳ hoặc đã hết tồn Salework).
-                Mã không có số bán luôn được xếp cuối khi sắp xếp theo SL bán / doanh số.
+                Hiển thị tất cả mã đang có trên Salework và mọi mã đã bán trong kỳ, kể cả mã sau đó bị xóa khỏi Salework.
+                Mã không có số bán luôn được xếp cuối khi sắp xếp theo số bán / doanh số.
+                <br />
+                SL bán là số Salework ghi nhận, còn gồm đơn hoàn. Bán thực = SL bán − Hoàn/trả. Doanh số là tiền của Bán thực (đã trừ đơn hoàn, chưa trừ phí sàn). Đơn giao thất bại trừ theo ngày bán; hàng khách trả trừ theo ngày kho nhập phiếu hoàn.
+                {salesFilters.shop_id ? ' Khi lọc theo shop, phiếu hoàn của kho không được trừ vì phiếu không ghi shop.' : ''}
             </div>
+            <ReturnsCoverageAlert days={salesSummary?.returns_days} />
             <Table
                 rowKey={(row) => row.code}
                 size="small"
@@ -647,7 +685,7 @@ const SalesManagementPage = () => {
                 dataSource={salesData}
                 loading={salesLoading}
                 onChange={handleSalesTableChange}
-                scroll={{ x: 1100 }}
+                scroll={{ x: 1320 }}
                 pagination={{
                     current: salesPagination.current,
                     pageSize: salesPagination.pageSize,
@@ -667,7 +705,7 @@ const SalesManagementPage = () => {
                                 Tổng ({Number(salesTotal).toLocaleString('vi-VN')} mã sau lọc)
                             </Table.Summary.Cell>
                             <Table.Summary.Cell index={2} align="right">
-                                {Number(salesSummary.sold_qty || 0).toLocaleString('vi-VN')}
+                                {Number(salesSummary.gross_qty || 0).toLocaleString('vi-VN')}
                             </Table.Summary.Cell>
                             <Table.Summary.Cell index={3} align="right">
                                 {Number(salesSummary.sold_revenue || 0).toLocaleString('vi-VN')}
@@ -676,6 +714,13 @@ const SalesManagementPage = () => {
                                 {Number(salesSummary.current_stock || 0).toLocaleString('vi-VN')}
                             </Table.Summary.Cell>
                             <Table.Summary.Cell index={5} colSpan={3} />
+                            <Table.Summary.Cell index={8} align="right">
+                                {Number(salesSummary.return_qty || 0) > 0 ? '-' : ''}
+                                {Number(salesSummary.return_qty || 0).toLocaleString('vi-VN')}
+                            </Table.Summary.Cell>
+                            <Table.Summary.Cell index={9} align="right">
+                                {Number(salesSummary.sold_qty || 0).toLocaleString('vi-VN')}
+                            </Table.Summary.Cell>
                         </Table.Summary.Row>
                     </Table.Summary>
                 ) : null)}

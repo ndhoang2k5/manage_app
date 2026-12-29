@@ -348,6 +348,7 @@ class HouseholdSalesService:
         aggregate: Dict[str, Dict] = {}
         seen_shop_keys: Set[Tuple[str, str, str]] = set()
         runs_by_brand: Dict[str, int] = {}
+        returns_days = {"done": 0, "total": 0}
 
         for brand_key in sorted(mappings_by_brand):
             brand_service = SalesManagementService(self.db, brand_key=brand_key)
@@ -400,6 +401,8 @@ class HouseholdSalesService:
                                     "name": name,
                                     "sold_qty": 0.0,
                                     "sold_revenue": 0.0,
+                                    "return_qty": 0.0,
+                                    "return_revenue": 0.0,
                                     "channels": set(),
                                     "shop_keys": set(),
                                     "shops": {},
@@ -419,12 +422,28 @@ class HouseholdSalesService:
                                 "provisional": bool(mapping.get("provisional")),
                             }
 
+            if self.db is not None:
+                for key, days in brand_service.returns_coverage(int(time_start), int(time_end)).items():
+                    returns_days[key] += days
+            for returned in brand_service.load_returns(int(time_start), int(time_end)) if self.db is not None else []:
+                # Warehouse receipts have no shop, so only lost orders can be tied to a household.
+                key = _shop_key(brand_key, returned["channel"], returned["shop_id"])
+                row = aggregate.get(returned["code"])
+                if key not in mapping_by_key or row is None:
+                    continue
+                row["return_qty"] += returned["return_qty"]
+                row["return_revenue"] += returned["return_revenue"]
+                row["sold_qty"] -= returned["return_qty"]
+                row["sold_revenue"] -= returned["return_revenue"]
+
         kw = str(keyword or "").strip().lower()
         rows: List[Dict] = []
         for code, row in aggregate.items():
-            if float(row["sold_qty"]) < float(min_qty or 0):
+            row["gross_qty"] = row["sold_qty"] + row["return_qty"]
+            row["gross_revenue"] = row["sold_revenue"] + row["return_revenue"]
+            if float(row["gross_qty"]) < float(min_qty or 0):
                 continue
-            if float(row["sold_revenue"]) < float(min_revenue or 0):
+            if float(min_revenue or 0) > 0 and float(row["sold_revenue"]) < float(min_revenue):
                 continue
             if kw and kw not in f"{code} {row.get('name') or ''}".lower():
                 continue
@@ -441,6 +460,10 @@ class HouseholdSalesService:
                 "name": row.get("name") or "",
                 "sold_qty": float(row["sold_qty"]),
                 "sold_revenue": float(row["sold_revenue"]),
+                "gross_qty": float(row["gross_qty"]),
+                "gross_revenue": float(row["gross_revenue"]),
+                "return_qty": float(row["return_qty"]),
+                "return_revenue": float(row["return_revenue"]),
                 "current_stock": float(stock_map.get(row["code"], 0)),
                 "channels": sorted(row["channels"]),
                 "shops_count": len(row["shop_keys"]),
@@ -453,7 +476,7 @@ class HouseholdSalesService:
         ]
 
         sort_key = str(sort_by or "sold_qty")
-        if sort_key not in {"code", "name", "sold_qty", "sold_revenue", "current_stock", "shops_count"}:
+        if sort_key not in {"code", "name", "sold_qty", "sold_revenue", "gross_qty", "gross_revenue", "return_qty", "current_stock", "shops_count"}:
             sort_key = "sold_qty"
         reverse = str(sort_dir or "desc").lower() != "asc"
         output_rows.sort(
@@ -478,6 +501,7 @@ class HouseholdSalesService:
             "items": output_rows,
             "total": total,
             "runs_by_brand": runs_by_brand,
+            "returns_days": returns_days,
             "configured_shops": mappings,
             "matched_shop_count": len(seen_shop_keys),
             "unmatched_configured_shops": unmatched,

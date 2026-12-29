@@ -119,6 +119,7 @@ Frontend ẩn menu và redirect route để cải thiện UX; đây không phả
 - `sales_report_items`: số lượng/doanh thu đã chuẩn hóa theo mã trong mỗi run.
 - `sales_product_stock_current`: snapshot tồn/giá/barcode mới nhất theo brand và mã.
 - `sales_priority_codes`: danh sách mã ưu tiên để đánh dấu/lọc.
+- `sales_lost_orders`, `sales_return_receipts`, `sales_return_items`, `sales_return_days`: hàng hoàn/trả cần trừ khỏi số bán (xem 6.5b).
 
 ### Kiểm tồn kế toán
 
@@ -231,7 +232,7 @@ Credential lấy từ biến môi trường theo brand: `SALEWORK_<BRAND>_CLIENT
 7. Khi run mới bao phủ hoàn toàn run cũ, run cũ được xóa để tránh double count.
 8. API report tổng hợp các run phù hợp, join tồn hiện tại và priority code, rồi lọc/tìm/sort/phân trang/top N.
 
-Backfill chia lịch sử thành chunk (mặc định sử dụng chunk 24 giờ từ request) và lưu con trỏ `next_cursor`. Đồng bộ tức thời bắt đầu từ `MAX(time_end)` đã có; lần đầu lấy từ `SALEWORK_SYNC_START_MS` hoặc tối đa một cửa sổ gần nhất.
+Backfill chia lịch sử thành chunk (mặc định sử dụng chunk 24 giờ từ request) và lưu con trỏ `next_cursor`. Đồng bộ tức thời bắt đầu từ `MAX(time_end)` đã có và tự chia thành nhiều cửa sổ nếu trễ quá giới hạn 24 giờ; lần đầu lấy từ `SALEWORK_SYNC_START_MS` hoặc tối đa một cửa sổ gần nhất.
 
 ### 6.2 Đồng bộ tồn sản phẩm
 
@@ -251,14 +252,27 @@ Lưu ý: worker nằm trong process web. Nếu chạy nhiều Uvicorn worker/con
 ### 6.4 Mã ưu tiên và báo cáo
 
 - Danh sách mã có thể `replace` hoặc `append` theo brand.
-- `sales_product_catalog`: danh mục các mã **hiện có trên Salework** theo brand (bản sao của `sales_product_stock_current`); được rebuild ở mỗi lần sync tồn (mã không còn trong product list Salework bị xóa khỏi cả bảng tồn lẫn catalog) và tự seed lần đầu từ bảng tồn. Báo cáo và xuất Excel chỉ liệt kê catalog rồi LEFT JOIN số bán trong kỳ (bảng tạm `tmp_period_sales`) và tồn hiện tại, nên mã chưa bán trong kỳ hoặc đã hết tồn vẫn hiển thị, còn mã chỉ có trong đơn cũ (SP đã xóa/nhập tay, tên rỗng hoặc tên ghép) không hiển thị nữa.
+- `sales_product_catalog`: danh mục các mã **hiện có trên Salework** theo brand (bản sao của `sales_product_stock_current`); được rebuild ở mỗi lần sync tồn (mã không còn trong product list Salework bị xóa khỏi cả bảng tồn lẫn catalog) và tự seed lần đầu từ bảng tồn. Báo cáo và xuất Excel liệt kê **catalog ∪ mọi mã có bán/hoàn trong kỳ** (gộp trong bảng tạm `tmp_period_sales`), nên mã chưa bán hoặc hết tồn vẫn hiển thị, và mã đã bán nhưng sau đó bị xóa khỏi Salework cũng hiển thị (`on_salework=false`, nhãn "Đã xóa trên Salework"). Từ 18/09 đến 29/12/2026 các mã đã xóa bị ẩn, làm trang nhãn thấp hơn Hộ kinh doanh (unbee 01/2026 thiếu 19.478/42.731 sp); không ẩn lại.
 - Báo cáo hỗ trợ keyword, chỉ mã ưu tiên, ngưỡng số lượng/doanh thu, sort (phía server, kể cả tồn kho), top N và phân trang. Khi sort theo SL bán/doanh số, mã không có số bán luôn nằm cuối dù chiều sort là gì.
 - Export Excel chi tiết theo shop gồm mã, tên, số bán, doanh thu, tồn, kênh, shop và cờ ưu tiên.
 - UI dùng cờ ưu tiên để đánh dấu các mã nằm trong danh sách đã tải/chọn.
 
+### 6.5b Bán thực (trừ hoàn/trả)
+
+`report/product` không trả trạng thái đơn. Đo trên API thật (12/2026): đơn `HỦY` **không** được đếm, đơn `THẤT THU` **vẫn** được đếm, không có dòng số âm cho hàng trả. Vì vậy:
+
+- `sold_qty`/`sold_revenue` trong API báo cáo là **số thực** = `gross_*` (số Salework) − `return_*` (bảng `sales_return_items`). Áp dụng cho màn hình số bán, Excel, Hộ kinh doanh và kế hoạch đặt vải.
+- Trên UI và Excel: cột SL bán = `gross_qty`; cột **Doanh số = `sold_revenue`** (tiền của Bán thực), lọc "Doanh số tối thiểu" cũng theo số này.
+- Nguồn `lost_order`: `getOrderReport` (v2) cho số đơn theo trạng thái của một khoảng thời gian; `isolate_lost_orders` chia đôi khoảng thời gian đến khi kênh chỉ còn đơn thất thu, rồi đọc `report/product` của khoảng đó. Trừ theo **ngày bán**, có shop.
+- Nguồn `receipt`: phiếu `returnImport` (v2 `getInventoryTransaction`). Bỏ qua phiếu "Nhập kho vì hủy…" (đã không được đếm). Phiếu không có mã đơn nên được ghép với đơn thất thu theo mã SP + số lượng trong 60 ngày; phiếu không ghép được trừ theo **ngày nhập phiếu**, không có shop, tiền = số lượng × giá bán trung bình.
+- `jobs/sales_returns_refresh.py` chạy 02:00 mỗi ngày cho 45 ngày gần nhất: lấy lại số bán (hủy muộn, đơn về trễ), tách đơn thất thu, đồng bộ phiếu. Chạy tay: `docker compose exec backend python -m jobs.sales_returns_refresh --brand unbee --from 2026-08-01`.
+- Số bán của ngày đã đối chiếu được lưu theo **từng giờ**; bộ chọn thời gian chính xác đến giờ.
+- API báo cáo trả `returns_days {done,total}` (số ngày trọn vẹn đã đối chiếu trong kỳ, không tính hôm nay). UI hiện cảnh báo và chữ "Chưa có" thay cho số 0 khi kỳ chưa được đối chiếu (`ReturnsCoverageAlert.jsx`).
+- Giới hạn: khách trả hàng mà kho không nhập phiếu và Salework vẫn ghi "THÀNH CÔNG" thì không thể biết để trừ. Doanh số chưa trừ phí sàn.
+
 ### 6.5 Kế hoạch đặt vải 4 tuần
 
-Module `fabric-planning` tìm code từ dữ liệu số bán đã lưu và tính bảng kế hoạch theo các tuần quanh `anchor_time_ms`. Luồng này dùng dữ liệu lịch sử trong `sales_report_*`, không gọi Salework trực tiếp mỗi lần xem. Vì vậy cần backfill/sync đủ các tuần trước khi tin vào kết quả.
+Module `fabric-planning` tìm code từ dữ liệu số bán đã lưu và tính bảng kế hoạch theo các tuần quanh `anchor_time_ms`. Số bán từng tuần được gọi trực tiếp từ Salework mỗi lần xem, sau đó trừ hoàn/trả trong `sales_return_items`.
 
 ## 7. Luồng kiểm tồn Salework - kế toán
 
@@ -341,6 +355,7 @@ Repo có test tập trung tại `backend/tests/test_sales_management.py`. Cần 
 | `SALEWORK_SYNC_START_MS`, `SALEWORK_MIN_SYNC_WINDOW_MS` | Mốc bắt đầu/cửa sổ sync nhỏ nhất |
 | `SALEWORK_AUTO_SYNC_ENABLED`, `SALEWORK_AUTO_SYNC_INTERVAL_SECONDS` | Worker tự động |
 | `SALEWORK_CATALOG_REFRESH_ENABLED` (mặc định true), `SALEWORK_CATALOG_REFRESH_HOUR` (mặc định 5), `SALEWORK_CATALOG_REFRESH_MINUTE` | Job `jobs/sales_catalog_daily_refresh.py`: mỗi ngày 1 lần kéo product list Salework cho 3 brand, rebuild `sales_product_catalog` (thêm mã mới, xóa mã đã xóa trên Salework), log số thêm/xóa. Chạy độc lập với worker số bán nên catalog vẫn được cập nhật kể cả khi sync số bán lỗi. |
+| `SALEWORK_RETURNS_REFRESH_ENABLED` (mặc định true), `SALEWORK_RETURNS_REFRESH_HOUR` (mặc định 2), `SALEWORK_RETURNS_LOOKBACK_DAYS` (mặc định 45) | Job đối chiếu hoàn/trả hằng đêm (mục 6.5b) |
 | `SALEWORK_AUTO_BOOTSTRAP_SCHEMA` | Cho service tự tạo bảng sales (chỉ hợp dev) |
 | `INVENTORY_CHECK_ENABLED` | Mount API kiểm tồn backend |
 | `VITE_INVENTORY_CHECK_ENABLED` | Hiện route/menu kiểm tồn frontend tại build time |

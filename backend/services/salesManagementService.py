@@ -9,6 +9,8 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from services.salesManagementUtils import (
+    is_price_missing,
+    restore_missing_prices,
     aggregate_sales_report,
     aggregate_sales_report_by_shop,
     aggregate_product_stock,
@@ -20,6 +22,9 @@ from services.salesManagementShops import get_shop_options, normalize_shop_id
 class SalesManagementService:
     REPORT_URL = "https://salework.net/api/open/stock/v1/report/product"
     PRODUCT_LIST_URL = "https://salework.net/api/open/stock/v1/product/list"
+    # A period picked as ...23:59:59 must include the run that ends at 00:00:00.
+    PERIOD_END_TOLERANCE_MS = 60 * 1000
+    V2_URL = "https://salework.net/api/open/stock/v2"
     SUPPORTED_BRANDS = {"unbee", "himomi", "ranbee"}
 
     @staticmethod
@@ -278,21 +283,26 @@ class SalesManagementService:
             "client-id": credentials["client_id"],
             "token": credentials["token"],
         }
-        body = json.dumps(payload or {}).encode("utf-8") if method == "POST" else None
+        request_body = json.dumps(payload or {}).encode("utf-8") if method == "POST" else None
 
         last_error = None
-        for _ in range(retry_count + 1):
-            req = request.Request(url, data=body, headers=headers, method=method)
+        for attempt in range(retry_count + 1):
+            if attempt:
+                time.sleep(attempt)
+            req = request.Request(url, data=request_body, headers=headers, method=method)
             try:
                 with request.urlopen(req, timeout=timeout_seconds) as response:
-                    body = response.read().decode("utf-8")
-                    parsed = json.loads(body)
-                    if parsed.get("status") != "success":
+                    parsed = json.loads(response.read().decode("utf-8"))
+                    # v1 answers {"status": "success"}, v2 answers {"success": true}
+                    if parsed.get("status") != "success" and parsed.get("success") is not True:
                         raise ValueError("Salework API trả về trạng thái không thành công")
                     return parsed
-            except (error.URLError, error.HTTPError, json.JSONDecodeError, ValueError) as exc:
+            except error.HTTPError as exc:
+                # The body is the only place Salework explains a 400.
+                detail = exc.read()[:300].decode("utf-8", "replace").strip()
+                last_error = f"{exc} {detail}".strip()
+            except (OSError, ValueError) as exc:  # URLError, timeouts, invalid JSON
                 last_error = exc
-                continue
 
         raise ValueError(f"Không thể gọi Salework API: {last_error}")
 
@@ -302,6 +312,12 @@ class SalesManagementService:
             method="POST",
             payload={"time_start": time_start, "time_end": time_end},
         )
+
+    def call_salework_v2(self, method_name: str, params: Dict):
+        """Read-only v2 methods (getOrderReport, getInventoryTransaction); returns `data`."""
+        return self._request_salework(
+            self.V2_URL, method="POST", payload={"method": method_name, "params": params}
+        ).get("data")
 
     def _get_salework_product_list(self) -> Dict:
         return self._request_salework(self.PRODUCT_LIST_URL, method="GET")
@@ -374,74 +390,219 @@ class SalesManagementService:
             return {"run_id": covering_run_id, "reused": True, "covered": True}
 
         raw_data = self._post_salework_report(time_start, time_end)
-        product_report = raw_data.get("data", {}).get("product_report", {})
-        items = aggregate_sales_report(product_report)
-
+        report = (raw_data.get("data") or {}).get("product_report") or {}
+        if self._has_missing_prices(report):
+            restore_missing_prices(
+                report,
+                self.unit_prices(self.get_stored_totals(time_start, time_end)),
+                self.load_code_prices(),
+            )
         try:
-            if existing_run_id:
-                self.db.execute(text("DELETE FROM sales_report_runs WHERE id = :run_id"), {"run_id": existing_run_id})
-            # Drop older runs that are fully covered by this incoming window
-            # to avoid double counting when a later backfill chunk supersedes
-            # previously synced smaller windows.
-            self.db.execute(
-                text(
-                    """
-                    DELETE FROM sales_report_runs
-                    WHERE brand_key = :brand_key
-                      AND time_start >= :time_start
-                      AND time_end <= :time_end
-                    """
-                ),
-                {"brand_key": self.brand_key, "time_start": time_start, "time_end": time_end},
+            run_id, items_count = self._store_run(
+                time_start, time_end, raw_data, user.get("id"), replace_run_id=existing_run_id
             )
-
-            self.db.execute(
-                text(
-                    """
-                    INSERT INTO sales_report_runs (brand_key, time_start, time_end, status, raw_payload, created_by)
-                    VALUES (:brand_key, :time_start, :time_end, :status, :raw_payload, :created_by)
-                    """
-                ),
-                {
-                    "brand_key": self.brand_key,
-                    "time_start": time_start,
-                    "time_end": time_end,
-                    "status": "success",
-                    "raw_payload": json.dumps(raw_data, ensure_ascii=False),
-                    "created_by": user.get("id"),
-                },
-            )
-            run_id = self.db.execute(text("SELECT LAST_INSERT_ID()")).fetchone()[0]
-
-            if items:
-                self.db.execute(
-                    text(
-                        """
-                        INSERT INTO sales_report_items
-                        (run_id, code, name, sold_qty, sold_revenue, channels_json, shops_count)
-                        VALUES (:run_id, :code, :name, :sold_qty, :sold_revenue, :channels_json, :shops_count)
-                        """
-                    ),
-                    [
-                        {
-                            "run_id": run_id,
-                            "code": row["code"],
-                            "name": row["name"],
-                            "sold_qty": row["sold_qty"],
-                            "sold_revenue": row["sold_revenue"],
-                            "channels_json": json.dumps(row["channels"], ensure_ascii=False),
-                            "shops_count": row["shops_count"],
-                        }
-                        for row in items
-                    ],
-                )
-
-            self._insert_shop_items(run_id, product_report)
             self.db.commit()
-            return {"run_id": run_id, "reused": False, "items_count": len(items)}
+            return {"run_id": run_id, "reused": False, "items_count": items_count}
         except Exception:
             self.db.rollback()
             raise
+
+    def _store_run(
+        self,
+        time_start: int,
+        time_end: int,
+        raw_data: Dict,
+        created_by: Optional[int],
+        replace_run_id: Optional[int] = None,
+    ) -> tuple:
+        """Store one window and drop the runs nested in it. Does not commit."""
+        product_report = raw_data.get("data", {}).get("product_report", {})
+        items = aggregate_sales_report(product_report)
+
+        if replace_run_id:
+            self.db.execute(text("DELETE FROM sales_report_runs WHERE id = :run_id"), {"run_id": replace_run_id})
+        # Drop older runs that are fully covered by this incoming window
+        # to avoid double counting when a later backfill chunk supersedes
+        # previously synced smaller windows.
+        self.db.execute(
+            text(
+                """
+                DELETE FROM sales_report_runs
+                WHERE brand_key = :brand_key
+                  AND time_start >= :time_start
+                  AND time_end <= :time_end
+                """
+            ),
+            {"brand_key": self.brand_key, "time_start": time_start, "time_end": time_end},
+        )
+
+        self.db.execute(
+            text(
+                """
+                INSERT INTO sales_report_runs (brand_key, time_start, time_end, status, raw_payload, created_by)
+                VALUES (:brand_key, :time_start, :time_end, :status, :raw_payload, :created_by)
+                """
+            ),
+            {
+                "brand_key": self.brand_key,
+                "time_start": time_start,
+                "time_end": time_end,
+                "status": "success",
+                "raw_payload": json.dumps(raw_data, ensure_ascii=False),
+                "created_by": created_by,
+            },
+        )
+        run_id = self.db.execute(text("SELECT LAST_INSERT_ID()")).fetchone()[0]
+
+        if items:
+            self.db.execute(
+                text(
+                    """
+                    INSERT INTO sales_report_items
+                    (run_id, code, name, sold_qty, sold_revenue, channels_json, shops_count)
+                    VALUES (:run_id, :code, :name, :sold_qty, :sold_revenue, :channels_json, :shops_count)
+                    """
+                ),
+                [
+                    {
+                        "run_id": run_id,
+                        "code": row["code"],
+                        "name": row["name"],
+                        "sold_qty": row["sold_qty"],
+                        "sold_revenue": row["sold_revenue"],
+                        "channels_json": json.dumps(row["channels"], ensure_ascii=False),
+                        "shops_count": row["shops_count"],
+                    }
+                    for row in items
+                ],
+            )
+
+        self._insert_shop_items(run_id, product_report)
+        return run_id, len(items)
+
+    @staticmethod
+    def _has_missing_prices(product_report: Dict) -> bool:
+        return any(
+            is_price_missing(product)
+            for shops in (product_report.values() if isinstance(product_report, dict) else [])
+            for shop in (shops if isinstance(shops, list) else [])
+            for product in (shop or {}).get("products") or []
+        )
+
+    @staticmethod
+    def unit_prices(stored: Dict) -> Dict:
+        """Unit price and name per (code, channel, shop) out of get_stored_totals()."""
+        return {
+            key: (revenue / qty, stored["names"].get(key) or "")
+            for key, (qty, revenue) in stored["totals"].items()
+            if qty > 0 and revenue > 0
+        }
+
+    def load_code_prices(self) -> Dict[str, tuple]:
+        """Average known selling price and name per code of the brand."""
+        rows = self.db.execute(
+            text(
+                """
+                SELECT i.code, SUM(i.sold_revenue) / SUM(i.sold_qty), MAX(NULLIF(i.name, ''))
+                FROM sales_report_items i JOIN sales_report_runs r ON r.id = i.run_id
+                WHERE r.brand_key = :brand_key AND i.sold_revenue > 0 AND i.sold_qty > 0
+                GROUP BY i.code
+                """
+            ),
+            {"brand_key": self.brand_key},
+        ).fetchall()
+        return {str(r[0]).upper(): (float(r[1] or 0), r[2] or "") for r in rows}
+
+    def get_stored_totals(self, time_start: int, time_end: int) -> Dict:
+        """Stored qty/revenue per (code, channel, shop) of a period, plus its run layout."""
+        params = {"brand_key": self.brand_key, "a": int(time_start), "z": int(time_end)}
+        layout = self.db.execute(
+            text(
+                """
+                SELECT SUM(time_start < :a OR time_end > :z), MAX(time_end - time_start)
+                FROM sales_report_runs
+                WHERE brand_key = :brand_key AND time_start < :z AND time_end > :a
+                """
+            ),
+            params,
+        ).fetchone()
+        rows = self.db.execute(
+            text(
+                """
+                SELECT i.code, i.channel, i.shop_id, SUM(i.sold_qty), SUM(i.sold_revenue), MAX(NULLIF(i.name, ''))
+                FROM sales_report_runs r JOIN sales_report_shop_items i ON i.run_id = r.id
+                WHERE r.brand_key = :brand_key AND r.time_start >= :a AND r.time_end <= :z
+                GROUP BY i.code, i.channel, i.shop_id
+                """
+            ),
+            params,
+        ).fetchall()
+        return {
+            "edge_runs": int(layout[0] or 0),
+            "longest_run_ms": int(layout[1] or 0),
+            "totals": {(r[0], r[1], r[2]): (float(r[3]), float(r[4])) for r in rows},
+            "names": {(r[0], r[1], r[2]): r[5] or "" for r in rows},
+        }
+
+    def replace_windows(self, windows: List[tuple]) -> None:
+        """Replace everything stored for a period with fresh reports. Does not commit.
+
+        `windows` is a contiguous list of (time_start, time_end, raw_data). Runs crossing
+        an edge of the period are cut there, otherwise their overlap is counted twice.
+        """
+        period_start, period_end = int(windows[0][0]), int(windows[-1][1])
+        params = {"brand_key": self.brand_key, "a": period_start, "z": period_end}
+        has_new = any(
+            aggregate_sales_report((raw.get("data") or {}).get("product_report") or {}) for _, _, raw in windows
+        )
+        if not has_new and self.get_stored_totals(period_start, period_end)["totals"]:
+            raise ValueError("Salework trả về báo cáo rỗng cho khoảng đã có số bán, giữ nguyên số cũ")
+
+        edge_runs = self.db.execute(
+            text(
+                """
+                SELECT id, time_start, time_end FROM sales_report_runs
+                WHERE brand_key = :brand_key
+                  AND ((time_start < :a AND time_end > :a) OR (time_start < :z AND time_end > :z))
+                """
+            ),
+            params,
+        ).fetchall()
+        pieces = []
+        for run_id, run_start, run_end in edge_runs:
+            if int(run_start) < period_start:
+                pieces.append((int(run_id), int(run_start), period_start))
+            if int(run_end) > period_end:
+                pieces.append((int(run_id), period_end, int(run_end)))
+        replacements = []
+        for run_id, piece_start, piece_end in pieces:
+            covered = self.db.execute(
+                text(
+                    """
+                    SELECT 1 FROM sales_report_runs
+                    WHERE brand_key = :brand_key AND id <> :run_id
+                      AND time_start <= :ps AND time_end >= :pe
+                    LIMIT 1
+                    """
+                ),
+                {"brand_key": self.brand_key, "run_id": run_id, "ps": piece_start, "pe": piece_end},
+            ).fetchone()
+            if not covered:
+                replacements.append((piece_start, piece_end, self._post_salework_report(piece_start, piece_end)))
+
+        for run_id in {int(r[0]) for r in edge_runs}:
+            self.db.execute(text("DELETE FROM sales_report_runs WHERE id = :id"), {"id": run_id})
+        self.db.execute(
+            text(
+                """
+                DELETE FROM sales_report_runs
+                WHERE brand_key = :brand_key AND time_start >= :a AND time_end <= :z
+                """
+            ),
+            params,
+        )
+        for window_start, window_end, raw in replacements + list(windows):
+            self._store_run(int(window_start), int(window_end), raw, 0)
 
     def sync_now(self, user: dict, start_time: Optional[int] = None) -> Dict:
         latest_end = self._get_latest_synced_end()
@@ -455,21 +616,27 @@ class SalesManagementService:
 
         min_window_ms = int(os.getenv("SALEWORK_MIN_SYNC_WINDOW_MS", "60000"))
         sales_result: Dict = {"synced": False, "reason": "window_too_small", "time_start": from_time, "time_end": to_time}
-        if to_time - from_time >= min_window_ms:
-            fetch_result = self.fetch_and_store(
-                time_start=from_time,
-                time_end=to_time,
-                user=user,
-                force_refresh=False,
-            )
-            sales_result = {
-                "synced": True,
-                "time_start": from_time,
-                "time_end": to_time,
-                **fetch_result,
-            }
+        sales_error: Optional[Exception] = None
+        cursor = from_time
+        try:
+            # After an outage the gap can exceed the report limit: catch up window by window.
+            while to_time - cursor >= min_window_ms:
+                chunk_end = min(cursor + self.max_report_window_ms, to_time)
+                fetch_result = self.fetch_and_store(
+                    time_start=cursor,
+                    time_end=chunk_end,
+                    user=user,
+                    force_refresh=False,
+                )
+                cursor = chunk_end
+                sales_result = {"synced": True, "time_start": from_time, "time_end": chunk_end, **fetch_result}
+        except Exception as exc:
+            sales_error = exc
 
+        # Stock does not depend on the sales report: refresh it even when sales failed.
         stock_result = self.sync_product_stock()
+        if sales_error is not None:
+            raise sales_error
         return {
             "sales": sales_result,
             "stock": stock_result,
@@ -650,7 +817,7 @@ class SalesManagementService:
                 SELECT id, time_start, time_end, created_at
                 FROM sales_report_runs
                 WHERE brand_key = :brand_key
-                ORDER BY id DESC
+                ORDER BY time_end DESC, id DESC
                 LIMIT 1
                 """
             )
@@ -675,6 +842,11 @@ class SalesManagementService:
             {"brand_key": self.brand_key},
         ).fetchone()
 
+        returns_status = self.db.execute(
+            text("SELECT MIN(day_start_ms), MAX(day_start_ms) FROM sales_return_days WHERE brand_key = :brand_key"),
+            {"brand_key": self.brand_key},
+        ).fetchone()
+
         return {
             "latest_run_id": latest_row[0] if latest_row else None,
             "latest_time_start": latest_row[1] if latest_row else None,
@@ -684,6 +856,8 @@ class SalesManagementService:
             "total_items": int(total_items or 0),
             "latest_stock_synced_at_ms": int(stock_status[0] or 0),
             "total_stock_products": int(stock_status[1] or 0),
+            "returns_from_ms": int(returns_status[0] or 0),
+            "returns_to_ms": int(returns_status[1] or 0),
         }
 
     def get_shop_options(self) -> List[Dict]:
@@ -790,11 +964,17 @@ class SalesManagementService:
             raise
         return built
 
+    # Goods booked back by the warehouse without an order id: shop unknown.
+    RECEIPT_CHANNEL_LABEL = "Hoàn kho"
+
     SORT_COLUMNS = {
         "code": "agg.code",
         "name": "agg.name",
         "sold_qty": "agg.sold_qty",
         "sold_revenue": "agg.sold_revenue",
+        "gross_qty": "agg.gross_qty",
+        "gross_revenue": "agg.gross_revenue",
+        "return_qty": "agg.return_qty",
         "shops_count": "agg.shops_count",
         "current_stock": "agg.current_stock",
     }
@@ -807,7 +987,12 @@ class SalesManagementService:
         min_qty: float,
         min_revenue: float,
     ) -> str:
-        """Every catalog code LEFT JOINed with period sales, current stock and priority flag.
+        """Every code of the period table with its current stock and priority flag.
+
+        tmp_period_sales holds the catalog plus every code sold or returned in the
+        period (see _add_catalog_codes_to_tmp), so totals match the Household report.
+
+        sold_qty / sold_revenue are net: gross_* (Salework report) minus return_*.
 
         tmp_period_sales must already be materialized (it is referenced exactly once
         so MySQL never has to reopen a temporary table).
@@ -815,32 +1000,38 @@ class SalesManagementService:
         params["brand_key"] = self.brand_key
         params["min_qty"] = float(min_qty or 0)
         params["min_revenue"] = float(min_revenue or 0)
-        where = ["c.brand_key = :brand_key"]
+        where = ["1 = 1"]
         kw = str(keyword or "").strip()
         if kw:
             params["keyword"] = f"%{kw}%"
-            where.append("(c.code LIKE :keyword OR c.name LIKE :keyword OR ps.name LIKE :keyword OR st.name LIKE :keyword)")
+            where.append("(ps.code LIKE :keyword OR c.name LIKE :keyword OR ps.name LIKE :keyword OR st.name LIKE :keyword)")
         if only_priority_codes:
             where.append("sp.code IS NOT NULL")
         if float(min_qty or 0) > 0:
-            where.append("COALESCE(ps.sold_qty, 0) >= :min_qty")
+            where.append("COALESCE(ps.gross_qty, 0) >= :min_qty")
         if float(min_revenue or 0) > 0:
             where.append("COALESCE(ps.sold_revenue, 0) >= :min_revenue")
         return f"""
             SELECT
-                c.code AS code,
-                COALESCE(NULLIF(st.name, ''), NULLIF(ps.name, ''), NULLIF(c.name, ''), c.code) AS name,
+                ps.code AS code,
+                COALESCE(NULLIF(st.name, ''), NULLIF(ps.name, ''), NULLIF(c.name, ''), ps.code) AS name,
                 COALESCE(ps.sold_qty, 0) AS sold_qty,
                 COALESCE(ps.sold_revenue, 0) AS sold_revenue,
+                COALESCE(ps.gross_qty, 0) AS gross_qty,
+                COALESCE(ps.gross_revenue, 0) AS gross_revenue,
+                COALESCE(ps.return_qty, 0) AS return_qty,
+                COALESCE(ps.return_revenue, 0) AS return_revenue,
                 COALESCE(ps.shops_count, 0) AS shops_count,
                 COALESCE(st.total_stock, 0) AS current_stock,
-                CASE WHEN sp.code IS NULL THEN 0 ELSE 1 END AS is_priority
-            FROM sales_product_catalog c
-            LEFT JOIN tmp_period_sales ps ON ps.code = c.code
+                CASE WHEN sp.code IS NULL THEN 0 ELSE 1 END AS is_priority,
+                CASE WHEN c.code IS NULL THEN 0 ELSE 1 END AS on_salework
+            FROM tmp_period_sales ps
+            LEFT JOIN sales_product_catalog c
+                ON c.brand_key = :brand_key AND c.code = ps.code
             LEFT JOIN sales_product_stock_current st
-                ON st.brand_key = :brand_key AND st.code = c.code
+                ON st.brand_key = :brand_key AND st.code = ps.code
             LEFT JOIN sales_priority_codes sp
-                ON sp.brand_key = :brand_key AND sp.code = c.code AND sp.is_active = 1
+                ON sp.brand_key = :brand_key AND sp.code = ps.code AND sp.is_active = 1
             WHERE {" AND ".join(where)}
         """
 
@@ -850,8 +1041,8 @@ class SalesManagementService:
         order_parts = []
         # Codes without any sales in the period always sink to the bottom when
         # ranking by sales, whatever the direction.
-        if sort_column in ("agg.sold_qty", "agg.sold_revenue"):
-            order_parts.append("(agg.sold_qty > 0 OR agg.sold_revenue > 0) DESC")
+        if sort_column in ("agg.sold_qty", "agg.sold_revenue", "agg.gross_qty", "agg.gross_revenue", "agg.return_qty"):
+            order_parts.append("(agg.gross_qty > 0 OR agg.return_qty > 0) DESC")
         order_parts.append(f"{sort_column} {direction}")
         if sort_column != "agg.sold_qty":
             order_parts.append("agg.sold_qty DESC")
@@ -883,7 +1074,7 @@ class SalesManagementService:
 
         if run_id is None and (time_start is None or time_end is None):
             latest = self.db.execute(
-                text("SELECT id FROM sales_report_runs WHERE brand_key = :brand_key ORDER BY id DESC LIMIT 1"),
+                text("SELECT id FROM sales_report_runs WHERE brand_key = :brand_key ORDER BY time_end DESC, id DESC LIMIT 1"),
                 {"brand_key": self.brand_key},
             ).fetchone()
             run_id = latest[0] if latest else None
@@ -905,6 +1096,10 @@ class SalesManagementService:
 
         self._prepare_tmp_run_ids(run_ids)
         self._prepare_tmp_period_sales(shop_filter)
+        returns_window = self._returns_window(run_id, time_start, time_end)
+        if returns_window:
+            self._apply_returns_to_tmp(returns_window[0], returns_window[1], shop_filter)
+        self._add_catalog_codes_to_tmp()
 
         params: Dict = {}
         base_sql = self._build_report_base_sql(params, keyword, only_priority_codes, min_qty, min_revenue)
@@ -912,7 +1107,8 @@ class SalesManagementService:
         count_row = self.db.execute(
             text(
                 f"""
-                SELECT COUNT(1), SUM(agg.sold_qty), SUM(agg.sold_revenue), SUM(agg.current_stock)
+                SELECT COUNT(1), SUM(agg.sold_qty), SUM(agg.sold_revenue), SUM(agg.current_stock),
+                       SUM(agg.gross_qty), SUM(agg.gross_revenue), SUM(agg.return_qty), SUM(agg.return_revenue)
                 FROM ({base_sql}) agg
                 """
             ),
@@ -927,9 +1123,11 @@ class SalesManagementService:
             count_row = self.db.execute(
                 text(
                     f"""
-                    SELECT COUNT(1), SUM(top.sold_qty), SUM(top.sold_revenue), SUM(top.current_stock)
+                    SELECT COUNT(1), SUM(top.sold_qty), SUM(top.sold_revenue), SUM(top.current_stock),
+                           SUM(top.gross_qty), SUM(top.gross_revenue), SUM(top.return_qty), SUM(top.return_revenue)
                     FROM (
-                        SELECT agg.sold_qty, agg.sold_revenue, agg.current_stock
+                        SELECT agg.sold_qty, agg.sold_revenue, agg.current_stock,
+                               agg.gross_qty, agg.gross_revenue, agg.return_qty, agg.return_revenue
                         FROM ({base_sql}) agg
                         ORDER BY {self._build_report_order_sql(sort_by, sort_dir)}
                         LIMIT :top_n
@@ -942,6 +1140,11 @@ class SalesManagementService:
             "sold_qty": float(count_row[1] or 0) if count_row else 0.0,
             "sold_revenue": float(count_row[2] or 0) if count_row else 0.0,
             "current_stock": float(count_row[3] or 0) if count_row else 0.0,
+            "gross_qty": float(count_row[4] or 0) if count_row else 0.0,
+            "gross_revenue": float(count_row[5] or 0) if count_row else 0.0,
+            "return_qty": float(count_row[6] or 0) if count_row else 0.0,
+            "return_revenue": float(count_row[7] or 0) if count_row else 0.0,
+            "returns_days": self.returns_coverage(*returns_window) if returns_window else None,
         }
 
         empty = {
@@ -970,7 +1173,9 @@ class SalesManagementService:
             text(
                 f"""
                 SELECT agg.code, agg.name, agg.sold_qty, agg.sold_revenue, agg.shops_count,
-                       agg.current_stock, agg.is_priority
+                       agg.current_stock, agg.is_priority,
+                       agg.gross_qty, agg.gross_revenue, agg.return_qty, agg.return_revenue,
+                       agg.on_salework
                 FROM ({base_sql}) agg
                 ORDER BY {self._build_report_order_sql(sort_by, sort_dir)}
                 LIMIT :limit OFFSET :offset
@@ -995,6 +1200,11 @@ class SalesManagementService:
                     "shops_count": int(row[4] or 0),
                     "current_stock": float(row[5] or 0),
                     "is_priority": bool(row[6]),
+                    "gross_qty": float(row[7] or 0),
+                    "gross_revenue": float(row[8] or 0),
+                    "return_qty": float(row[9] or 0),
+                    "return_revenue": float(row[10] or 0),
+                    "on_salework": bool(row[11]),
                 }
             )
 
@@ -1029,7 +1239,11 @@ class SalesManagementService:
                     name VARCHAR(255) NULL,
                     sold_qty DECIMAL(18, 4) NOT NULL DEFAULT 0,
                     sold_revenue DECIMAL(18, 2) NOT NULL DEFAULT 0,
-                    shops_count INT NOT NULL DEFAULT 0
+                    shops_count INT NOT NULL DEFAULT 0,
+                    gross_qty DECIMAL(18, 4) NOT NULL DEFAULT 0,
+                    gross_revenue DECIMAL(18, 2) NOT NULL DEFAULT 0,
+                    return_qty DECIMAL(18, 4) NOT NULL DEFAULT 0,
+                    return_revenue DECIMAL(18, 2) NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -1072,6 +1286,119 @@ class SalesManagementService:
                     """
                 )
             )
+
+        self.db.execute(text("UPDATE tmp_period_sales SET gross_qty = sold_qty, gross_revenue = sold_revenue"))
+
+    def _add_catalog_codes_to_tmp(self) -> None:
+        """Add the catalog codes without sales in the period, so they are listed too."""
+        self.db.execute(
+            text(
+                """
+                INSERT IGNORE INTO tmp_period_sales (code)
+                SELECT code FROM sales_product_catalog WHERE brand_key = :brand_key
+                """
+            ),
+            {"brand_key": self.brand_key},
+        )
+
+    def _returns_window(
+        self, run_id: Optional[int], time_start: Optional[int], time_end: Optional[int]
+    ) -> Optional[tuple]:
+        """Period whose returns apply to the selected runs."""
+        if run_id is None:
+            return (int(time_start), int(time_end)) if time_start is not None and time_end is not None else None
+        row = self.db.execute(
+            text("SELECT time_start, time_end FROM sales_report_runs WHERE id = :id AND brand_key = :brand_key"),
+            {"id": int(run_id), "brand_key": self.brand_key},
+        ).fetchone()
+        return (int(row[0]), int(row[1])) if row else None
+
+    def returns_coverage(self, time_start: int, time_end: int) -> Dict:
+        """How many complete VN days of the period already had their returns reconciled.
+
+        Without this a day not reconciled yet looks the same as a day without returns.
+        """
+        day_ms, vn_offset = 86_400_000, 7 * 3_600_000
+
+        def day_start(ms: int) -> int:
+            return (int(ms) + vn_offset) // day_ms * day_ms - vn_offset
+
+        first = day_start(time_start)
+        # Today is only reconciled by tonight's job, so it is not counted as missing.
+        stop = min(int(time_end), day_start(int(time.time() * 1000)))
+        total = max(0, -((first - stop) // day_ms))
+        if not total:
+            return {"done": 0, "total": 0}
+        done = self.db.execute(
+            text(
+                "SELECT COUNT(1) FROM sales_return_days "
+                "WHERE brand_key = :brand_key AND day_start_ms >= :first AND day_start_ms < :stop"
+            ),
+            {"brand_key": self.brand_key, "first": first, "stop": stop},
+        ).scalar()
+        return {"done": int(done or 0), "total": total}
+
+    def _apply_returns_to_tmp(self, time_start: int, time_end: int, shop_id: str = "") -> None:
+        """Subtract returned goods from tmp_period_sales, keeping gross and returns visible.
+
+        Warehouse receipts carry no shop, so a shop filter only sees lost orders.
+        """
+        params: Dict = {"brand_key": self.brand_key, "a": time_start, "z": time_end}
+        shop_sql = ""
+        if shop_id:
+            shop_sql = "AND shop_id = :shop_id"
+            params["shop_id"] = shop_id
+        self.db.execute(
+            text(
+                f"""
+                INSERT INTO tmp_period_sales (code, name, sold_qty, sold_revenue, return_qty, return_revenue)
+                SELECT r.code, r.name, -r.qty, -r.revenue, r.qty, r.revenue
+                FROM (
+                    SELECT code, MAX(NULLIF(name, '')) AS name,
+                           SUM(return_qty) AS qty, SUM(return_revenue) AS revenue
+                    FROM sales_return_items
+                    WHERE brand_key = :brand_key AND event_ms >= :a AND event_ms < :z {shop_sql}
+                    GROUP BY code
+                ) r
+                ON DUPLICATE KEY UPDATE
+                    sold_qty = tmp_period_sales.sold_qty - r.qty,
+                    sold_revenue = tmp_period_sales.sold_revenue - r.revenue,
+                    return_qty = r.qty,
+                    return_revenue = r.revenue
+                """
+            ),
+            params,
+        )
+
+    def load_returns(self, time_start: int, time_end: int, shop_id: str = "") -> List[Dict]:
+        """Returned goods of a period per code + channel + shop."""
+        params: Dict = {"brand_key": self.brand_key, "a": int(time_start), "z": int(time_end)}
+        shop_sql = ""
+        if shop_id:
+            shop_sql = "AND shop_id = :shop_id"
+            params["shop_id"] = shop_id
+        rows = self.db.execute(
+            text(
+                f"""
+                SELECT code, channel, shop_id, MAX(NULLIF(name, '')), SUM(return_qty), SUM(return_revenue)
+                FROM sales_return_items
+                WHERE brand_key = :brand_key AND event_ms >= :a AND event_ms < :z {shop_sql}
+                GROUP BY code, channel, shop_id
+                """
+            ),
+            params,
+        ).fetchall()
+        return [
+            {
+                "code": str(r[0]).strip().upper(),
+                "channel": r[1] or "",
+                "shop_id": r[2] or "",
+                "name": r[3] or "",
+                "return_qty": float(r[4] or 0),
+                "return_revenue": float(r[5] or 0),
+            }
+            for r in rows
+        ]
 
     def _load_channels_for_codes(self, codes: List[str], shop_id: str = "") -> Dict[str, set]:
         """Distinct sales channels of the page's codes inside the selected period."""
@@ -1197,7 +1524,7 @@ class SalesManagementService:
             {
                 "brand_key": self.brand_key,
                 "time_start": int(time_start),
-                "time_end": int(time_end),
+                "time_end": int(time_end) + self.PERIOD_END_TOLERANCE_MS,
                 "max_window_ms": self.max_report_window_ms,
             },
         ).fetchall()
@@ -1243,7 +1570,7 @@ class SalesManagementService:
             {
                 "brand_key": self.brand_key,
                 "time_start": int(time_start),
-                "time_end": int(time_end),
+                "time_end": int(time_end) + self.PERIOD_END_TOLERANCE_MS,
                 "max_window_ms": self.max_report_window_ms,
             },
         ).fetchall()
@@ -1283,7 +1610,8 @@ class SalesManagementService:
             time_end=time_end,
         )
 
-        # Same universe as the on-screen report: only codes currently on Salework.
+        # Same universe as the on-screen report: every code sold or returned in the
+        # period, even if since deleted from Salework, plus the codes on Salework now.
         self._ensure_catalog_seeded()
         catalog_rows = self.db.execute(
             text("SELECT code, name FROM sales_product_catalog WHERE brand_key = :brand_key"),
@@ -1312,7 +1640,7 @@ class SalesManagementService:
                 if shop_filter and str(row.get("shop_id") or "").strip() != shop_filter:
                     continue
                 code = str(row["code"] or "").strip().upper()
-                if code not in catalog_names:
+                if not code:
                     continue
                 key = (code, row["channel"], row["shop_id"])
                 bucket = shop_aggregate.setdefault(
@@ -1324,6 +1652,8 @@ class SalesManagementService:
                         "shop_id": row["shop_id"],
                         "sold_qty": 0.0,
                         "sold_revenue": 0.0,
+                        "return_qty": 0.0,
+                        "return_revenue": 0.0,
                     },
                 )
                 if row.get("name") and not bucket["name"]:
@@ -1339,6 +1669,32 @@ class SalesManagementService:
                     product_bucket["name"] = bucket["name"]
                 product_bucket["sold_qty"] += float(row.get("sold_qty") or 0)
                 product_bucket["sold_revenue"] += float(row.get("sold_revenue") or 0)
+
+        returns_window = self._returns_window(run_id, time_start, time_end)
+        for row in self.load_returns(*returns_window, shop_filter) if returns_window else []:
+            code = row["code"]
+            channel = row["channel"] or self.RECEIPT_CHANNEL_LABEL
+            bucket = shop_aggregate.setdefault(
+                (code, channel, row["shop_id"]),
+                {
+                    "code": code,
+                    "name": row["name"] or catalog_names.get(code, ""),
+                    "channel": channel,
+                    "shop_id": row["shop_id"],
+                    "sold_qty": 0.0,
+                    "sold_revenue": 0.0,
+                    "return_qty": 0.0,
+                    "return_revenue": 0.0,
+                },
+            )
+            totals = product_totals.setdefault(
+                code, {"code": code, "name": bucket["name"], "sold_qty": 0.0, "sold_revenue": 0.0}
+            )
+            for target in (bucket, totals):
+                target["return_qty"] = target.get("return_qty", 0.0) + row["return_qty"]
+                target["return_revenue"] = target.get("return_revenue", 0.0) + row["return_revenue"]
+                target["sold_qty"] -= row["return_qty"]
+                target["sold_revenue"] -= row["return_revenue"]
 
         priority_rows = self.db.execute(
             text("SELECT code FROM sales_priority_codes WHERE brand_key = :brand_key AND is_active = 1"),
@@ -1373,9 +1729,10 @@ class SalesManagementService:
         keyword_value = str(keyword or "").strip().lower()
         qualifying_codes = set()
         for code, totals in product_totals.items():
-            if float(totals.get("sold_qty") or 0) < float(min_qty or 0):
+            # Same thresholds as the on-screen report: Salework quantity, net revenue.
+            if float(totals.get("sold_qty") or 0) + float(totals.get("return_qty") or 0) < float(min_qty or 0):
                 continue
-            if float(totals.get("sold_revenue") or 0) < float(min_revenue or 0):
+            if float(min_revenue or 0) > 0 and float(totals.get("sold_revenue") or 0) < float(min_revenue):
                 continue
             if keyword_value:
                 haystack = f"{code} {totals.get('name') or ''}".lower()
@@ -1414,6 +1771,10 @@ class SalesManagementService:
                     "name": row.get("name") or product_totals.get(code, {}).get("name") or "",
                     "sold_qty": float(row.get("sold_qty") or 0),
                     "sold_revenue": float(row.get("sold_revenue") or 0),
+                    "return_qty": float(row.get("return_qty") or 0),
+                    "return_revenue": float(row.get("return_revenue") or 0),
+                    "gross_qty": float(row.get("sold_qty") or 0) + float(row.get("return_qty") or 0),
+                    "gross_revenue": float(row.get("sold_revenue") or 0) + float(row.get("return_revenue") or 0),
                     "current_stock": stock_map.get(code, 0.0),
                     "channel": row.get("channel") or "",
                     "shop_id": row.get("shop_id") or "",
@@ -1421,9 +1782,15 @@ class SalesManagementService:
                 }
             )
 
+        for totals in product_totals.values():
+            totals["gross_qty"] = totals["sold_qty"] + totals.get("return_qty", 0.0)
+            totals["gross_revenue"] = totals["sold_revenue"] + totals.get("return_revenue", 0.0)
         sort_column = {
             "sold_qty": "sold_qty",
             "sold_revenue": "sold_revenue",
+            "gross_qty": "gross_qty",
+            "gross_revenue": "gross_revenue",
+            "return_qty": "return_qty",
             "code": "code",
             "current_stock": "current_stock",
         }.get(str(sort_by), "sold_qty")
@@ -1449,11 +1816,11 @@ class SalesManagementService:
             ),
             reverse=reverse,
         )
-        if sort_column in ("sold_qty", "sold_revenue"):
+        if sort_column in ("sold_qty", "sold_revenue", "gross_qty", "gross_revenue", "return_qty"):
             export_rows.sort(
                 key=lambda r: 0 if (
-                    float(product_totals.get(r["code"], {}).get("sold_qty") or 0) > 0
-                    or float(product_totals.get(r["code"], {}).get("sold_revenue") or 0) > 0
+                    float(product_totals.get(r["code"], {}).get("gross_qty") or 0) > 0
+                    or float(product_totals.get(r["code"], {}).get("return_qty") or 0) > 0
                 ) else 1
             )
 
@@ -1557,8 +1924,13 @@ class SalesManagementService:
                     code_name_map[code] = str(row.get("name"))
                 qty_map[code] = float(qty_map.get(code, 0.0)) + float(row.get("sold_qty") or 0)
 
+            returned_map: Dict[str, float] = {}
+            for row in self.load_returns(int(start_ms), int(end_ms)):
+                returned_map[row["code"]] = returned_map.get(row["code"], 0.0) + row["return_qty"]
+
             for code in selected_codes:
-                code_weekly_qty[code][i] = float(qty_map.get(code, 0.0))
+                # Demand cannot be negative even if old goods came back this week.
+                code_weekly_qty[code][i] = max(0.0, qty_map.get(code, 0.0) - returned_map.get(code, 0.0))
 
         placeholders = ", ".join([f":c{i}" for i in range(len(selected_codes))])
         params = {f"c{i}": code for i, code in enumerate(selected_codes)}
