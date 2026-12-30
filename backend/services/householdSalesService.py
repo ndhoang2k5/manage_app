@@ -27,15 +27,15 @@ HOUSEHOLD_CONFIGS: Dict[str, Dict] = {
                 "brand_key": "unbee",
                 "channel": "Tiktok",
                 "shop_id": "7494799271700827004",
-                "shop_name": "TikTok Unbee (chờ đối chiếu tên)",
-                "provisional": True,
+                "shop_name": "TikTok Unbee VN",
+                "provisional": False,
             },
             {
                 "brand_key": "unbee",
                 "channel": "Tiktok",
                 "shop_id": "7495100035829696886",
-                "shop_name": "TikTok Unbee (chờ đối chiếu tên)",
-                "provisional": True,
+                "shop_name": "TikTok Unbee Baby",
+                "provisional": False,
             },
             {
                 "brand_key": "unbee",
@@ -302,6 +302,24 @@ class HouseholdSalesService:
             _REPORT_CACHE[key] = (now, deepcopy(data))
 
     @staticmethod
+    def _shop_row(row: Dict, key: Tuple[str, str, str], mapping: Dict) -> Dict:
+        """The code's figures in one shop; the shops of a code add up to its totals."""
+        return row["shops"].setdefault(
+            key,
+            {
+                "brand_key": mapping["brand_key"],
+                "channel": mapping["channel"],
+                "shop_id": mapping["shop_id"],
+                "shop_name": mapping.get("shop_name") or mapping["shop_id"],
+                "provisional": bool(mapping.get("provisional")),
+                "sold_qty": 0.0,
+                "sold_revenue": 0.0,
+                "return_qty": 0.0,
+                "return_revenue": 0.0,
+            },
+        )
+
+    @staticmethod
     def _paginate_result(data: Dict, page: int, page_size: int) -> Dict:
         safe_page = max(1, int(page or 1))
         safe_page_size = max(1, min(int(page_size or 50), 5000))
@@ -432,13 +450,9 @@ class HouseholdSalesService:
                             row["sold_revenue"] += float(product.get("revenue") or 0)
                             row["channels"].add(str(channel))
                             row["shop_keys"].add(key)
-                            row["shops"][key] = {
-                                "brand_key": brand_key,
-                                "channel": str(channel),
-                                "shop_id": shop_id,
-                                "shop_name": mapping.get("shop_name") or shop_id,
-                                "provisional": bool(mapping.get("provisional")),
-                            }
+                            shop_row = self._shop_row(row, key, mapping)
+                            shop_row["sold_qty"] += float(product.get("amount") or 0)
+                            shop_row["sold_revenue"] += float(product.get("revenue") or 0)
 
             if self.db is not None:
                 for key, days in brand_service.returns_coverage(int(time_start), int(time_end)).items():
@@ -461,16 +475,20 @@ class HouseholdSalesService:
                 row = aggregate.get(returned["code"])
                 if key not in mapping_by_key or row is None:
                     continue
-                row["return_qty"] += returned["return_qty"]
-                row["return_revenue"] += returned["return_revenue"]
-                row["sold_qty"] -= returned["return_qty"]
-                row["sold_revenue"] -= returned["return_revenue"]
+                for target in (row, self._shop_row(row, key, mapping_by_key[key])):
+                    target["return_qty"] += returned["return_qty"]
+                    target["return_revenue"] += returned["return_revenue"]
+                    target["sold_qty"] -= returned["return_qty"]
+                    target["sold_revenue"] -= returned["return_revenue"]
 
         kw = str(keyword or "").strip().lower()
         rows: List[Dict] = []
         for code, row in aggregate.items():
             row["gross_qty"] = row["sold_qty"] + row["return_qty"]
             row["gross_revenue"] = row["sold_revenue"] + row["return_revenue"]
+            for shop_row in row["shops"].values():
+                shop_row["gross_qty"] = shop_row["sold_qty"] + shop_row["return_qty"]
+                shop_row["gross_revenue"] = shop_row["sold_revenue"] + shop_row["return_revenue"]
             if float(row["gross_qty"]) < float(min_qty or 0):
                 continue
             if float(min_revenue or 0) > 0 and float(row["sold_revenue"]) < float(min_revenue):

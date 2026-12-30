@@ -108,21 +108,22 @@ def export_household_sales_report(
             "Hoan/tra",
             "SL ban",
         ])
+        # One row per shop, so filtering the sheet by channel or shop gives the right sums.
         for row in data.get("items") or []:
-            shops = row.get("shops") or []
-            ws.append([
-                row.get("code", ""),
-                row.get("name", ""),
-                row.get("sold_qty", 0),
-                row.get("sold_revenue", 0),
-                row.get("current_stock", 0),
-                ", ".join(row.get("channels") or []),
-                ", ".join(sorted({str(s.get("shop_name") or "") for s in shops if s.get("shop_name")})),
-                ", ".join(sorted({str(s.get("shop_id") or "") for s in shops if s.get("shop_id")})),
-                ", ".join(sorted({str(s.get("brand_key") or "") for s in shops if s.get("brand_key")})),
-                row.get("return_qty", 0),
-                row.get("gross_qty", 0),
-            ])
+            for shop in sorted(row.get("shops") or [], key=lambda s: -s["sold_qty"]):
+                ws.append([
+                    row.get("code", ""),
+                    row.get("name", ""),
+                    shop["sold_qty"],
+                    shop["sold_revenue"],
+                    row.get("current_stock", 0),
+                    shop["channel"],
+                    shop["shop_name"],
+                    shop["shop_id"],
+                    shop["brand_key"],
+                    shop["return_qty"],
+                    shop["gross_qty"],
+                ])
 
         output = io.BytesIO()
         wb.save(output)

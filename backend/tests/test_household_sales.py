@@ -50,6 +50,10 @@ class HouseholdSalesServiceTests(unittest.TestCase):
         self.assertEqual(result["items"][0]["shops_count"], 2)
         self.assertEqual(result["items"][0]["current_stock"], 7.0)
         self.assertEqual(result["matched_shop_count"], 2)
+        self.assertEqual(
+            {shop["shop_name"]: shop["gross_qty"] for shop in result["items"][0]["shops"]},
+            {"TikTok Unbee VN": 2.0, "TikTok Unbee Baby": 3.0},
+        )
         load_stock.assert_called_once_with(["PN01"], {"unbee", "ranbee"})
         self.assertEqual(result["stock_brand_keys"], ["ranbee", "unbee"])
 

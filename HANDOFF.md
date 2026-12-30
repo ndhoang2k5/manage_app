@@ -257,6 +257,7 @@ Lưu ý: worker nằm trong process web. Nếu chạy nhiều Uvicorn worker/con
 - Export Excel chi tiết theo shop gồm mã, tên, số bán, doanh thu, tồn, kênh, shop và cờ ưu tiên.
 - UI dùng cờ ưu tiên để đánh dấu các mã nằm trong danh sách đã tải/chọn.
 
+- Excel của Hộ kinh doanh ghi mỗi mã × shop một dòng (màn hình gộp mỗi mã một dòng); cột tồn kho lặp lại ở các dòng cùng mã.
 - Hộ kinh doanh gom shop theo `HOUSEHOLD_CONFIGS` (`backend/services/householdSalesService.py`). Shop chuyển HKD giữa chừng khai báo `active_from` (ngày VN): chỉ bán/hoàn từ ngày đó được tính. Shopee Unbee Tinny Body `1404479884` thuộc HKD Lê Doãn Bắc từ 01/08/2026.
 
 ### 6.5b Bán thực (trừ hoàn/trả)
