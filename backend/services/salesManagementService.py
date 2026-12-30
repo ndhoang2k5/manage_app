@@ -307,10 +307,15 @@ class SalesManagementService:
         raise ValueError(f"Không thể gọi Salework API: {last_error}")
 
     def _post_salework_report(self, time_start: int, time_end: int) -> Dict:
+        """Report of the orders in [time_start, time_end), in ms.
+
+        Salework leaves out orders placed exactly on either bound, so the start is moved
+        1 ms back; otherwise an order on the edge of two windows is in neither.
+        """
         return self._request_salework(
             self.REPORT_URL,
             method="POST",
-            payload={"time_start": time_start, "time_end": time_end},
+            payload={"time_start": int(time_start) - 1, "time_end": int(time_end)},
         )
 
     def call_salework_v2(self, method_name: str, params: Dict):

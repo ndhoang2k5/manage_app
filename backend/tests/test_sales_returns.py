@@ -12,6 +12,22 @@ from services.salesReturnsUtils import (
 )
 
 
+class ReportWindowTests(unittest.TestCase):
+    def test_orders_on_the_edge_of_two_windows_are_counted_once(self):
+        from unittest.mock import patch
+        from services.salesManagementService import SalesManagementService as Service
+
+        orders = [999, 1000, 1999, 2000]
+        svc = Service.__new__(Service)
+
+        def salework(url, method, payload):  # both bounds are exclusive on the real API
+            return [o for o in orders if payload["time_start"] < o < payload["time_end"]]
+
+        with patch.object(svc, "_request_salework", side_effect=salework):
+            seen = svc._post_salework_report(0, 1000) + svc._post_salework_report(1000, 2000)
+        self.assertEqual(seen, [999, 1000, 1999])
+
+
 class FakeSalework:
     """Orders: (ms, channel, state, code, qty). Mirrors the behaviour measured on the real API."""
 
@@ -89,6 +105,9 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(classify_receipt("Nhập kho vì hủy 1 đơn hàng 261020ABC"), "cancel")
         self.assertEqual(classify_receipt("Nhập hàng trả về cho 1 đơn hàng"), "return")
         self.assertEqual(classify_receipt("npp Hùng huyền trả về"), "other")
+        self.assertEqual(classify_receipt("Đơn hàng HCD1PL1 bị hủy bởi sw1"), "cancel")
+        self.assertEqual(classify_receipt("Hàng đi live KOL trả về kho"), "cancel")
+        self.assertEqual(classify_receipt("Nhập hoàn kho từ đơn đổi trả HCD1PL1"), "other")
 
     @staticmethod
     def _order(oid, ms, items, count=1):

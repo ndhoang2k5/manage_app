@@ -48,7 +48,8 @@ class SalesReturnsService:
         return parse_order_states(data)
 
     def _fetch_report(self, start_ms: int, end_ms: int, shop_prices: Dict, code_prices: Dict) -> Dict:
-        raw = self.sales._post_salework_report(start_ms, end_ms)
+        # Bounds are inclusive here, like those of getOrderReport.
+        raw = self.sales._post_salework_report(start_ms, end_ms + 1)
         # Without this a refresh would wipe the revenue of products deleted on Salework.
         restore_missing_prices((raw.get("data") or {}).get("product_report") or {}, shop_prices, code_prices)
         return raw

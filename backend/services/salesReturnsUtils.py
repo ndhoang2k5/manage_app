@@ -141,9 +141,9 @@ def same_totals(left: Dict, right: Dict, revenue_tolerance: float = 50.0) -> boo
 
 
 def classify_receipt(note) -> str:
-    """cancel: goods of a cancelled order (never counted as sold, must not be subtracted)."""
+    """cancel: goods never counted as sold (cancelled order, livestream loan), must not be subtracted."""
     text = _norm(note).lower()
-    if "vì hủy" in text or "vì huỷ" in text:
+    if any(mark in text for mark in ("vì hủy", "vì huỷ", "bị hủy", "bị huỷ", "live kol")):
         return "cancel"
     if text.startswith("nhập hàng trả về"):
         return "return"
