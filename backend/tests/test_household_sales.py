@@ -89,6 +89,24 @@ class HouseholdSalesServiceTests(unittest.TestCase):
         self.assertEqual(set(result["runs_by_brand"]), {"unbee", "ranbee"})
         load_stock.assert_called_once_with(["PN01"], {"unbee", "ranbee"})
 
+    def test_shop_counts_only_from_the_day_it_joined_the_household(self):
+        joined, hour = 1785517200000, 3_600_000  # 2026-08-01 00:00 VN
+
+        def run(run_id, start, qty):
+            report = {"Shopee": [{"shopId": "1404479884", "products": [{"code": "PN01", "amount": qty, "revenue": qty}]}]}
+            return (run_id, start, start + hour, json.dumps({"data": {"product_report": report}}))
+
+        service = HouseholdSalesService(db=None)
+        with patch.object(
+            service, "_fetch_selected_runs_with_payload", return_value=[run(1, joined - hour, 100), run(2, joined, 4)]
+        ), patch.object(service, "_load_stock", return_value={}):
+            across = service.get_report("le_doan_bac", joined - hour, joined + hour)
+            before = service.get_report("le_doan_bac", joined - hour, joined)
+        self.assertEqual(across["items"][0]["sold_qty"], 4.0)
+        self.assertEqual(len(across["configured_shops"]), 3)
+        self.assertEqual(before["items"], [])
+        self.assertEqual(len(before["configured_shops"]), 2)
+
     def test_unknown_household_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "không hợp lệ"):
             HouseholdSalesService(db=None).get_report("unknown", 1000, 3000)

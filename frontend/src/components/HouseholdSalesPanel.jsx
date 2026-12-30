@@ -395,7 +395,7 @@ const HouseholdSalesPanel = ({
                                 color={shop.provisional ? 'orange' : (unmatched ? 'default' : 'green')}
                                 title={`${shop.brand_key} / ${shop.channel} / ${shop.shop_id}`}
                             >
-                                {shop.shop_name}{shop.provisional ? ' · cần xác nhận' : ''}{unmatched ? ' · không phát sinh' : ''}
+                                {shop.shop_name}{shop.active_from ? ` · tính từ ${dayjs(shop.active_from).format('DD/MM/YYYY')}` : ''}{shop.provisional ? ' · cần xác nhận' : ''}{unmatched ? ' · không phát sinh' : ''}
                             </Tag>
                         );
                     })}

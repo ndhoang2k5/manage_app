@@ -3,6 +3,7 @@ import os
 import threading
 import time
 from copy import deepcopy
+from datetime import datetime
 from collections import defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -14,11 +15,13 @@ from services.salesManagementService import SalesManagementService
 
 # Salework report/product only returns shopId + products, not the shop name.
 # Keep the business mapping in one place until it is moved to an admin-managed DB table.
+# active_from (YYYY-MM-DD, VN time): the shop joined the household on that day; its
+# earlier sales are not counted.
 HOUSEHOLD_CONFIGS: Dict[str, Dict] = {
     "le_doan_bac": {
         "key": "le_doan_bac",
         "name": "Hộ kinh doanh Lê Doãn Bắc",
-        "expected_shop_names": ["Unbee Việt Nam", "Unbee Baby"],
+        "expected_shop_names": ["Unbee Việt Nam", "Unbee Baby", "Unbee Tinny Body (Shopee)"],
         "shops": [
             {
                 "brand_key": "unbee",
@@ -33,6 +36,14 @@ HOUSEHOLD_CONFIGS: Dict[str, Dict] = {
                 "shop_id": "7495100035829696886",
                 "shop_name": "TikTok Unbee (chờ đối chiếu tên)",
                 "provisional": True,
+            },
+            {
+                "brand_key": "unbee",
+                "channel": "Shopee",
+                "shop_id": "1404479884",
+                "shop_name": "Unbee Tinny Body",
+                "provisional": False,
+                "active_from": "2026-08-01",
             },
         ],
     },
@@ -105,6 +116,11 @@ HOUSEHOLD_STOCK_BRAND_KEYS: Set[str] = {
 _REPORT_CACHE: Dict[Tuple, Tuple[float, Dict]] = {}
 _REPORT_CACHE_LOCK = threading.Lock()
 _REPORT_CACHE_MAX_ENTRIES = 32
+
+
+def _active_from_ms(shop: Dict) -> int:
+    value = shop.get("active_from")
+    return int(datetime.fromisoformat(f"{value}T00:00:00+07:00").timestamp() * 1000) if value else 0
 
 
 def _shop_key(brand_key: str, channel: str, shop_id: str) -> Tuple[str, str, str]:
@@ -336,7 +352,9 @@ class HouseholdSalesService:
             cached_page["cache_hit"] = True
             return cached_page
 
-        mappings = [dict(shop) for shop in config.get("shops") or []]
+        mappings = [
+            dict(shop) for shop in config.get("shops") or [] if _active_from_ms(shop) < int(time_end)
+        ]
         mapping_by_key = {
             _shop_key(shop["brand_key"], shop["channel"], shop["shop_id"]): shop
             for shop in mappings
@@ -380,7 +398,7 @@ class HouseholdSalesService:
                         shop_id = str(raw_shop.get("shopId") or "").strip()
                         key = _shop_key(brand_key, channel, shop_id)
                         mapping = mapping_by_key.get(key)
-                        if not mapping:
+                        if not mapping or int(run[1]) < _active_from_ms(mapping):
                             continue
                         seen_shop_keys.add(key)
 
@@ -425,7 +443,19 @@ class HouseholdSalesService:
             if self.db is not None:
                 for key, days in brand_service.returns_coverage(int(time_start), int(time_end)).items():
                     returns_days[key] += days
-            for returned in brand_service.load_returns(int(time_start), int(time_end)) if self.db is not None else []:
+            returns = []
+            if self.db is not None:
+                late_shops = {
+                    shop["shop_id"]: _active_from_ms(shop)
+                    for shop in mappings_by_brand[brand_key] if _active_from_ms(shop) > int(time_start)
+                }
+                returns = [
+                    row for row in brand_service.load_returns(int(time_start), int(time_end))
+                    if row["shop_id"] not in late_shops
+                ]
+                for shop_id, since in late_shops.items():
+                    returns += brand_service.load_returns(since, int(time_end), shop_id)
+            for returned in returns:
                 # Warehouse receipts have no shop, so only lost orders can be tied to a household.
                 key = _shop_key(brand_key, returned["channel"], returned["shop_id"])
                 row = aggregate.get(returned["code"])
