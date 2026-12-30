@@ -28,7 +28,7 @@ const SALES_BRANDS = [
 
 const HOUSEHOLD_MODE_KEY = 'household';
 const SALES_PAGE_SIZE_OPTIONS = ['20', '50', '100', '200'];
-const DEFAULT_SALES_SORT = { sort_by: 'gross_qty', sort_dir: 'desc' };
+const DEFAULT_SALES_SORT = { sort_by: 'sold_qty', sort_dir: 'desc' };
 const SORTABLE_FIELDS = new Set([
     'code', 'gross_qty', 'sold_revenue', 'current_stock', 'shops_count', 'return_qty', 'sold_qty',
 ]);
@@ -327,15 +327,16 @@ const SalesManagementPage = () => {
         },
         { title: 'Tên sản phẩm', dataIndex: 'name', ellipsis: true },
         {
-            title: 'SL bán',
-            dataIndex: 'gross_qty',
-            width: 110,
+            title: 'Bán thực',
+            dataIndex: 'sold_qty',
+            width: 120,
             align: 'right',
             sorter: true,
-            sortOrder: sortOrderFor('gross_qty'),
+            sortOrder: sortOrderFor('sold_qty'),
             render: (v) => {
                 const n = Number(v || 0);
-                return <span style={n > 0 ? undefined : { color: '#bfbfbf' }}>{n.toLocaleString('vi-VN')}</span>;
+                const color = n > 0 ? undefined : (n < 0 ? '#cf1322' : '#bfbfbf');
+                return <b style={{ color }}>{n.toLocaleString('vi-VN')}</b>;
             },
         },
         {
@@ -414,16 +415,15 @@ const SalesManagementPage = () => {
             },
         },
         {
-            title: 'Bán thực',
-            dataIndex: 'sold_qty',
-            width: 120,
+            title: 'SL bán',
+            dataIndex: 'gross_qty',
+            width: 110,
             align: 'right',
             sorter: true,
-            sortOrder: sortOrderFor('sold_qty'),
+            sortOrder: sortOrderFor('gross_qty'),
             render: (v) => {
                 const n = Number(v || 0);
-                const color = n > 0 ? undefined : (n < 0 ? '#cf1322' : '#bfbfbf');
-                return <b style={{ color }}>{n.toLocaleString('vi-VN')}</b>;
+                return <span style={n > 0 ? undefined : { color: '#bfbfbf' }}>{n.toLocaleString('vi-VN')}</span>;
             },
         },
     ];
@@ -705,7 +705,7 @@ const SalesManagementPage = () => {
                                 Tổng ({Number(salesTotal).toLocaleString('vi-VN')} mã sau lọc)
                             </Table.Summary.Cell>
                             <Table.Summary.Cell index={2} align="right">
-                                {Number(salesSummary.gross_qty || 0).toLocaleString('vi-VN')}
+                                {Number(salesSummary.sold_qty || 0).toLocaleString('vi-VN')}
                             </Table.Summary.Cell>
                             <Table.Summary.Cell index={3} align="right">
                                 {Number(salesSummary.sold_revenue || 0).toLocaleString('vi-VN')}
@@ -719,7 +719,7 @@ const SalesManagementPage = () => {
                                 {Number(salesSummary.return_qty || 0).toLocaleString('vi-VN')}
                             </Table.Summary.Cell>
                             <Table.Summary.Cell index={9} align="right">
-                                {Number(salesSummary.sold_qty || 0).toLocaleString('vi-VN')}
+                                {Number(salesSummary.gross_qty || 0).toLocaleString('vi-VN')}
                             </Table.Summary.Cell>
                         </Table.Summary.Row>
                     </Table.Summary>
